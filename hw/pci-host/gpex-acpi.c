@@ -109,6 +109,7 @@ void acpi_dsdt_add_gpex(Aml *scope, struct GPEXConfig *cfg)
     CrsRangeSet crs_range_set;
     CrsRangeEntry *entry;
     int i;
+    bool first_cxl = true;
 
     /* Reset GPU ID for each complete ACPI table build */
     acpi_egm_memory_reset_gpu_id();
@@ -167,6 +168,42 @@ void acpi_dsdt_add_gpex(Aml *scope, struct GPEXConfig *cfg)
              */
             crs = build_crs(PCI_HOST_BRIDGE(BUS(bus)->parent), &crs_range_set,
                             cfg->pio.base, 0, 0, 0);
+            if (is_cxl && first_cxl && cfg->cxl_mmio.size) {
+                CrsRangeSet tmp;
+
+                /*
+                 * The CXL Fixed Memory Window (CFMWS) is a system-wide GPA
+                 * range that all CXL devices share.  Only the first CXL root
+                 * bridge emits the QWord descriptor; adding it to every bridge
+                 * would give the OS duplicate resource claims for the same range.
+                 *
+                 * crs_replace_with_free_ranges() removes any 64-bit ranges
+                 * already claimed by the bridge that overlap the CFMWS window.
+                 * In the current address map they should not overlap, but this
+                 * makes the code safe if that ever changes.
+                 */
+                crs_range_set_init(&tmp);
+                for (i = 0; i < crs_range_set.mem_64bit_ranges->len; i++) {
+                    entry = g_ptr_array_index(crs_range_set.mem_64bit_ranges,
+                                              i);
+                    crs_range_insert(tmp.mem_64bit_ranges,
+                                     entry->base, entry->limit);
+                }
+                crs_replace_with_free_ranges(tmp.mem_64bit_ranges,
+                    cfg->cxl_mmio.base,
+                    cfg->cxl_mmio.base + cfg->cxl_mmio.size - 1);
+                for (i = 0; i < tmp.mem_64bit_ranges->len; i++) {
+                    entry = g_ptr_array_index(tmp.mem_64bit_ranges, i);
+                    aml_append(crs,
+                        aml_qword_memory(AML_POS_DECODE, AML_MIN_FIXED,
+                            AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE,
+                            0x0000, entry->base, entry->limit, 0x0000,
+                            entry->limit - entry->base + 1));
+                }
+                crs_range_set_free(&tmp);
+                first_cxl = false;
+            }
+
             aml_append(dev, aml_name_decl("_CRS", crs));
 
             if (is_cxl) {
