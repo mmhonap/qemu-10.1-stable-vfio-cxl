@@ -65,6 +65,10 @@ void vfio_region_write(void *opaque, hwaddr addr,
         break;
     }
 
+    if (region->notify_change) {
+        region->notify_change(opaque, addr, data, size);
+    }
+
     ret = vbasedev->io_ops->region_write(vbasedev, region->nr,
                                          addr, size, &buf, region->post_wr);
     if (ret != size) {

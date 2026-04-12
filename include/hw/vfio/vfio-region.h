@@ -30,6 +30,13 @@ typedef struct VFIORegion {
     VFIOMmap *mmaps;
     uint8_t nr; /* cache the region number for debug */
     bool post_wr; /* writes can be posted */
+    /*
+     * Optional write notification hook.  When set, vfio_region_write() calls
+     * this before forwarding the write to the kernel.  Used by CXL HDM decoder
+     * emulation to intercept CTRL register writes.
+     */
+    void (*notify_change)(void *opaque, hwaddr addr,
+                          uint64_t data, unsigned size);
 } VFIORegion;
 
 
