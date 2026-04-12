@@ -3492,6 +3492,99 @@ static bool vfio_cxl_derive_hdm_info(VFIODevice *vbasedev, VFIOCXL *cxl)
     return false;
 }
 
+/*
+ * Called when the guest writes to the COMP_REGS VFIO region.  Monitors HDM
+ * decoder CTRL writes for COMMIT/UNCOMMIT transitions and maps or unmaps the
+ * DPA region in guest physical address space.
+ */
+static void vfio_cxl_hdm_regs_changed(void *opaque, hwaddr addr,
+                                       uint64_t data, unsigned size)
+{
+    VFIORegion *region = opaque;
+    VFIODevice *vbasedev = region->vbasedev;
+    VFIOPCIDevice *vdev = container_of(vbasedev, VFIOPCIDevice, vbasedev);
+    VFIOCXL *cxl = &vdev->cxl;
+    MemoryRegion *sys_mem = get_system_memory();
+    uint64_t offset, reg_offset, index;
+    uint32_t cur_val, write_val;
+
+    if (addr < cxl->hdm_decoder_offset) {
+        return;
+    }
+
+    if (size != 4 || (addr & 0x3)) {
+        warn_report("vfio-cxl: HDM write at 0x%" HWADDR_PRIx
+                    " size %u not 32-bit aligned",
+                    addr, size);
+        return;
+    }
+
+    offset = addr - cxl->hdm_decoder_offset;
+    /*
+     * Decoder records begin at CXL_HDM_DECODER_FIRST_OFF from the HDM
+     * Decoder Capability base; each record is CXL_HDM_DECODER_RECORD_SIZE
+     * bytes.  Writes below that offset target the HDMC register, not any
+     * decoder.  reg_offset is the offset from the start of the record; only
+     * CTRL writes (reg_offset == CXL_HDM_DECODER0_CTRL_OFFSET(0)) are acted on.
+     */
+    if (offset < CXL_HDM_DECODER_FIRST_OFF) {
+        return;
+    }
+    index      = (offset - CXL_HDM_DECODER_FIRST_OFF) /
+        CXL_HDM_DECODER_RECORD_SIZE;
+    if (index >= cxl->hdm_count) {
+        return;
+    }
+    reg_offset = offset - CXL_HDM_DECODER_RECORD_SIZE * index;
+
+    if (reg_offset != CXL_HDM_DECODER0_CTRL_OFFSET(0)) {
+        return;
+    }
+
+    write_val = (uint32_t)data;
+    if (!read_region(region, &cur_val,
+                     cxl->hdm_decoder_offset +
+                     CXL_HDM_DECODER0_CTRL_OFFSET(index))) {
+        return;
+    }
+
+    trace_vfio_cxl_hdm_ctrl_write(vbasedev->name, index, cur_val, write_val);
+
+    if (cur_val & CXL_HDM_CTRL_COMMIT_LOCK) {
+        trace_vfio_cxl_hdm_decoder_locked(vbasedev->name, index);
+        return;
+    }
+
+    if ((cur_val & CXL_HDM_CTRL_COMMITTED) &&
+        !(write_val & CXL_HDM_CTRL_COMMIT)) {
+        memory_region_transaction_begin();
+        memory_region_del_subregion(sys_mem, cxl->region.mem);
+        memory_region_transaction_commit();
+        cxl->dpa_in_system_mem = false;
+        trace_vfio_cxl_hdm_unmap(vbasedev->name);
+    } else if (!(cur_val & CXL_HDM_CTRL_COMMITTED) &&
+               (write_val & CXL_HDM_CTRL_COMMIT)) {
+        uint32_t base_hi, base_lo;
+        uint64_t base;
+
+        if (!read_region(region, &base_lo,
+                         cxl->hdm_decoder_offset +
+                         CXL_HDM_DECODER0_BASE_LOW_OFFSET(index)) ||
+            !read_region(region, &base_hi,
+                         cxl->hdm_decoder_offset +
+                         CXL_HDM_DECODER0_BASE_HIGH_OFFSET(index))) {
+            return;
+        }
+        base = ((uint64_t)base_hi << 32) |
+               (uint64_t)(base_lo & CXL_HDM_BASE_LO_ADDR_MASK);
+        memory_region_transaction_begin();
+        memory_region_add_subregion_overlap(sys_mem, base, cxl->region.mem, 0);
+        memory_region_transaction_commit();
+        cxl->dpa_in_system_mem = true;
+        trace_vfio_cxl_hdm_map(vbasedev->name, base);
+    }
+}
+
 static bool vfio_cxl_setup(VFIOPCIDevice *vdev, Error **errp)
 {
     VFIODevice *vbasedev = &vdev->vbasedev;
@@ -3567,6 +3660,7 @@ static bool vfio_cxl_setup(VFIOPCIDevice *vdev, Error **errp)
         return false;
     }
     cxl->hdm_regs_size = comp_info->size;
+    cxl->comp_regs_region.notify_change = vfio_cxl_hdm_regs_changed;
 
     if (!vfio_cxl_derive_hdm_info(vbasedev, cxl)) {
         error_setg(errp, "vfio-cxl: failed to derive HDM info from COMP_REGS");
