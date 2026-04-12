@@ -131,6 +131,7 @@ typedef struct VFIOCXL {
     uint64_t dpa_size;
     hwaddr   fmws_base;         /* guest PA base programmed into HDM decoder 0 */
     bool     dpa_in_system_mem;
+    MemoryRegion *gpu_regs_aliases[2];
     VFIORegion region;
     VFIORegion comp_regs_region;
 } VFIOCXL;

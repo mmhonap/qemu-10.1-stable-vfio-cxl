@@ -1903,8 +1903,12 @@ static void vfio_bar_prepare(VFIOPCIDevice *vdev, int nr)
     uint32_t pci_bar;
     int ret;
 
+    bool cxl_comp_regs_bar = (vdev->vbasedev.flags & VFIO_DEVICE_FLAGS_CXL) &&
+                              nr == vdev->cxl.hdm_regs_bar_index &&
+                              vdev->cxl.comp_regs_region.mem;
+
     /* Skip both unimplemented BARs and the upper half of 64bit BARS. */
-    if (!bar->region.size) {
+    if (!bar->region.size && !cxl_comp_regs_bar) {
         return;
     }
 
@@ -1921,7 +1925,14 @@ static void vfio_bar_prepare(VFIOPCIDevice *vdev, int nr)
     bar->mem64 = bar->ioport ? 0 : (pci_bar & PCI_BASE_ADDRESS_MEM_TYPE_64);
     bar->type = pci_bar & (bar->ioport ? ~PCI_BASE_ADDRESS_IO_MASK :
                                          ~PCI_BASE_ADDRESS_MEM_MASK);
-    bar->size = bar->region.size;
+    /*
+     * CXL comp-reg BAR: use physical size when the kernel exposes it;
+     * fall back to pow2ceil of hdm_regs_offset + hdm_regs_size.
+     */
+    bar->size = (cxl_comp_regs_bar && !bar->region.size)
+                    ? pow2ceil(vdev->cxl.hdm_regs_offset +
+                               vdev->cxl.hdm_regs_size)
+                    : bar->region.size;
 
     /* IO regions are sync, memory can be async */
     bar->region.post_wr = (bar->ioport == 0);
@@ -1945,12 +1956,65 @@ static void vfio_bar_register(VFIOPCIDevice *vdev, int nr)
         return;
     }
 
+    bool use_comp_regs = (vdev->vbasedev.flags & VFIO_DEVICE_FLAGS_CXL) &&
+                          nr == vdev->cxl.hdm_regs_bar_index &&
+                          vdev->cxl.comp_regs_region.mem;
+
     bar->mr = g_new0(MemoryRegion, 1);
     name = g_strdup_printf("%s base BAR %d", vdev->vbasedev.name, nr);
     memory_region_init_io(bar->mr, OBJECT(vdev), NULL, NULL, name, bar->size);
     g_free(name);
 
-    if (bar->region.size) {
+    if (use_comp_regs) {
+        /*
+         * Layer 0: GPU/accelerator register windows from the sparse-mmap cap.
+         *
+         * The kernel lists mmappable regions via
+         * VFIO_REGION_INFO_CAP_SPARSE_MMAP.
+         * Three topologies are possible:
+         *   A: [gpu_regs | comp_regs]        1 area starting at 0
+         *   B: [comp_regs | gpu_regs]        1 area starting at comp_end
+         *   C: [gpu_regs | comp_regs | gpu_regs]  2 areas
+         * Create one alias MR per sparse area; the CXL block stays invisible.
+         */
+        if (bar->region.size && bar->region.nr_mmaps > 0 &&
+            bar->region.nr_mmaps <= ARRAY_SIZE(vdev->cxl.gpu_regs_aliases)) {
+            int mi;
+            for (mi = 0; mi < bar->region.nr_mmaps; mi++) {
+                uint64_t area_off  = bar->region.mmaps[mi].offset;
+                uint64_t area_size = bar->region.mmaps[mi].size;
+                char *aname = g_strdup_printf("%s BAR%d gpu-regs[%d]",
+                                              vdev->vbasedev.name, nr, mi);
+                vdev->cxl.gpu_regs_aliases[mi] = g_new0(MemoryRegion, 1);
+                memory_region_init_alias(vdev->cxl.gpu_regs_aliases[mi],
+                                         OBJECT(vdev), aname,
+                                         bar->region.mem, area_off, area_size);
+                g_free(aname);
+                memory_region_add_subregion(bar->mr, area_off,
+                                            vdev->cxl.gpu_regs_aliases[mi]);
+            }
+            if (vfio_region_mmap(&bar->region)) {
+                warn_report("vfio-cxl: failed to mmap %s BAR %d GPU windows",
+                            vdev->vbasedev.name, nr);
+            }
+        } else if (bar->region.size) {
+            memory_region_add_subregion(bar->mr, 0, bar->region.mem);
+            if (vfio_region_mmap(&bar->region)) {
+                warn_report("vfio-cxl: failed to mmap %s BAR %d",
+                            vdev->vbasedev.name, nr);
+            }
+        }
+
+        /*
+         * Layer 1: COMP_REGS emulation overlay at hdm_regs_offset, priority 1.
+         * Covers the CXL.mem register area; overrides any GPU alias at that
+         * range.
+         */
+        memory_region_add_subregion_overlap(bar->mr, vdev->cxl.hdm_regs_offset,
+                                            vdev->cxl.comp_regs_region.mem, 1);
+        trace_vfio_cxl_bar_subregion(vdev->vbasedev.name, nr,
+                                     vdev->cxl.hdm_regs_offset);
+    } else if (bar->region.size) {
         memory_region_add_subregion(bar->mr, 0, bar->region.mem);
 
         if (vfio_region_mmap(&bar->region)) {
@@ -1977,10 +2041,34 @@ void vfio_pci_bars_exit(VFIOPCIDevice *vdev)
 
     for (i = 0; i < PCI_ROM_SLOT; i++) {
         VFIOBAR *bar = &vdev->bars[i];
+        bool use_comp_regs = (vdev->vbasedev.flags & VFIO_DEVICE_FLAGS_CXL) &&
+                             i == vdev->cxl.hdm_regs_bar_index &&
+                             vdev->cxl.comp_regs_region.mem;
 
         vfio_bar_quirk_exit(vdev, i);
         vfio_region_exit(&bar->region);
-        if (bar->region.size) {
+        if (use_comp_regs && bar->mr) {
+            bool had_aliases = false;
+            int mi;
+
+            memory_region_del_subregion(bar->mr,
+                                        vdev->cxl.comp_regs_region.mem);
+            for (mi = 0;
+                 mi < (int)ARRAY_SIZE(vdev->cxl.gpu_regs_aliases);
+                 mi++) {
+                if (vdev->cxl.gpu_regs_aliases[mi]) {
+                    memory_region_del_subregion(bar->mr,
+                                                vdev->cxl.gpu_regs_aliases[mi]);
+                    object_unparent(OBJECT(vdev->cxl.gpu_regs_aliases[mi]));
+                    g_free(vdev->cxl.gpu_regs_aliases[mi]);
+                    vdev->cxl.gpu_regs_aliases[mi] = NULL;
+                    had_aliases = true;
+                }
+            }
+            if (!had_aliases && bar->region.size) {
+                memory_region_del_subregion(bar->mr, bar->region.mem);
+            }
+        } else if (bar->region.size) {
             memory_region_del_subregion(bar->mr, bar->region.mem);
         }
     }
