@@ -215,3 +215,4 @@ vfio_cxl_hdm_ctrl_write(const char *name, uint64_t index, uint32_t cur, uint32_t
 vfio_cxl_hdm_decoder_locked(const char *name, uint64_t index) " (%s) decoder[%"PRIu64"] COMMIT_LOCK set, ignoring write"
 vfio_cxl_hdm_unmap(const char *name) " (%s) COMMITTED cleared: removing DPA from guest address space"
 vfio_cxl_hdm_map(const char *name, uint64_t base) " (%s) COMMIT set: mapping DPA at guest GPA 0x%"PRIx64
+vfio_cxl_locked_hdm(const char *name, uint64_t fmws, uint32_t blo, uint32_t bhi, uint32_t ctrl) " (%s) fmws_base=0x%"PRIx64" wrote decoder0 base_lo=0x%08x base_hi=0x%08x ctrl=0x%08x"

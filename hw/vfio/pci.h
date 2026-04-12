@@ -134,6 +134,7 @@ typedef struct VFIOCXL {
     MemoryRegion *gpu_regs_aliases[2];
     VFIORegion region;
     VFIORegion comp_regs_region;
+    Notifier   machine_done;
 } VFIOCXL;
 
 struct VFIOPCIDevice {
