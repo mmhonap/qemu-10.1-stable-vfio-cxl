@@ -1797,6 +1797,17 @@ static bool vfio_msix_early_setup(VFIOPCIDevice *vdev, Error **errp)
         } else if (vfio_pci_is(vdev, PCI_VENDOR_ID_BAIDU,
                                PCI_DEVICE_ID_KUNLUN_VF)) {
             msix->pba_offset = 0xb400;
+        } else if ((vdev->vbasedev.flags & VFIO_DEVICE_FLAGS_CXL) &&
+                   msix->pba_bar == vdev->cxl.hdm_regs_bar_index) {
+            /*
+             * The CXL Component Register BAR has size 0 as reported by the
+             * kernel, so the PBA offset check above triggers even though the
+             * BAR is real.  Trigger relocation so vfio_pci_relocate_msix()
+             * places the table in the upper part of the reconstructed bar->mr.
+             */
+            if (vdev->msix_relo == OFF_AUTO_PCIBAR_OFF) {
+                vdev->msix_relo = OFF_AUTO_PCIBAR_BAR0 + msix->pba_bar;
+            }
         } else if (vdev->msix_relo == OFF_AUTO_PCIBAR_OFF) {
             error_setg(errp, "hardware reports invalid configuration, "
                        "MSIX PBA outside of specified BAR");
