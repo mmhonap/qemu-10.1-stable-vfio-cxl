@@ -3112,7 +3112,7 @@ bool vfio_pci_populate_device(VFIOPCIDevice *vdev, Error **errp)
         char *name = g_strdup_printf("%s BAR %d", vbasedev->name, i);
 
         ret = vfio_region_setup(OBJECT(vdev), vbasedev,
-                                &vdev->bars[i].region, i, name);
+                                &vdev->bars[i].region, i, name, NULL);
         g_free(name);
 
         if (ret) {
@@ -3453,7 +3453,7 @@ static bool vfio_cxl_setup(VFIOPCIDevice *vdev, Error **errp)
         return false;
     }
     ret = vfio_region_setup(OBJECT(vdev), vbasedev, &cxl->region,
-                            region_info->index, "cxl-dpa");
+                            region_info->index, "cxl-dpa", NULL);
     if (ret) {
         error_setg(errp, "vfio-cxl: failed to set up DPA region");
         return false;
@@ -3474,7 +3474,7 @@ static bool vfio_cxl_setup(VFIOPCIDevice *vdev, Error **errp)
         return false;
     }
     ret = vfio_region_setup(OBJECT(vdev), vbasedev, &cxl->comp_regs_region,
-                            comp_info->index, "cxl-comp-regs");
+                            comp_info->index, "cxl-comp-regs", NULL);
     if (ret) {
         error_setg(errp, "vfio-cxl: failed to set up COMP_REGS region");
         return false;
